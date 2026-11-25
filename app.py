@@ -276,6 +276,11 @@ def is_ezbuy(remarks):
     )
 
 
+def is_pandan_location(remarks):
+    """Explicit warehouse marker: 21 Pandan means our PANDAN warehouse."""
+    return bool(re.search(r'21\s*pandan', str(remarks), re.I))
+
+
 # ============================================================
 # 判断是否 ICA RED SEAL
 # ============================================================
@@ -368,6 +373,13 @@ def analyze(df):
     # --------------------------------------------------------
 
     third_week = defaultdict(set)
+
+
+    # --------------------------------------------------------
+    # Explicit PANDAN warehouse marker / 月 / 周 / 柜号
+    # --------------------------------------------------------
+
+    pandan_location_week = defaultdict(set)
 
 
     # --------------------------------------------------------
@@ -492,6 +504,11 @@ def analyze(df):
                 ''
             )
         )
+
+        # An explicit 21 Pandan address always confirms unstuffing
+        # at our PANDAN warehouse, regardless of Platform / ICA tag.
+        if is_pandan_location(remarks):
+            pandan_location_week[(mk, wk)].add(container)
 
 
         # ----------------------------------------------------
@@ -632,6 +649,8 @@ def analyze(df):
 
         third_week,
 
+        pandan_location_week,
+
         third_project_month,
 
         ica_project_month,
@@ -652,7 +671,7 @@ def analyze(df):
 # 月度指标 / 环比
 # ============================================================
 
-def monthly_metrics(mk, pw, tw, project_order=None):
+def monthly_metrics(mk, pw, tw, project_order=None, pandan_location_week=None):
     month_pandan = 0
     month_overall = 0
     project_order = project_order or PROJECT_ORDER
@@ -663,6 +682,10 @@ def monthly_metrics(mk, pw, tw, project_order=None):
         for p in PANDAN_PROJECTS:
             pandan_containers.update(pw.get((mk, w, p), set()))
         pandan_containers -= third_containers
+        # Explicit 21 Pandan address takes precedence over project rules
+        # and EZBUY exclusion: it confirms the actual warehouse location.
+        if pandan_location_week:
+            pandan_containers.update(pandan_location_week.get((mk, w), set()))
         month_pandan += len(pandan_containers)
         month_overall += sum(counts.values())
     return month_pandan, month_overall
@@ -729,6 +752,8 @@ def build_html(df):
 
         tw,
 
+        pandan_location_week,
+
         tpm,
 
         ipm,
@@ -754,7 +779,7 @@ def build_html(df):
     out = []
 
     monthly_summary = {
-        mk: monthly_metrics(mk, pw, tw, project_order)
+        mk: monthly_metrics(mk, pw, tw, project_order, pandan_location_week)
         for mk in months
     }
 
@@ -1374,17 +1399,16 @@ for monthly and weekly classification.
 
 <strong>PANDAN unstuffing rule:</strong>
 
-Projects handled by the PANDAN warehouse include
-COMONE PANDAN、TAOBAO、PDD、CAINIAO-COM。CAINIAO-COE is tracked separately and is excluded from PANDAN.
-
-LAZADA, COMONE Direct, PDD-SPX, and CAINIAO-COE
-are excluded from PANDAN.
+The existing project-based PANDAN classification is retained.
+In addition, if Remarks For Container contains <strong>21 Pandan</strong>
+(including 21pandan / @21 pandan), the container is counted as unstuffed
+at our PANDAN warehouse regardless of its project or ICA RED SEAL status.
 
 If the Remarks For Container field contains
 <strong>EZBUY</strong>
 the container is classified as third-party unstuffing.
-It is still included in the overall and original project counts,
-但are excluded from PANDAN.
+It is still included in the overall and original project counts.
+An explicit 21 Pandan address takes precedence for PANDAN warehouse counting.
 
 <br>
 
@@ -1768,6 +1792,12 @@ the container is automatically classified as an ICA container.
             # 也不是 PANDAN 仓库拆柜，所以排除。
 
             pandan_containers -= third_containers
+
+            # Explicit 21 Pandan address confirms our warehouse location,
+            # regardless of project type or ICA / EZBUY remarks.
+            pandan_containers.update(
+                pandan_location_week.get((mk, w), set())
+            )
 
 
             pandan = len(
