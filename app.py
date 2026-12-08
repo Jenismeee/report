@@ -31,7 +31,9 @@ PANDAN_PROJECTS = {
     'COMONE_PANDAN',
     'TAOBAO',
     'PDD',
-    'CAINIAO_COM'
+    'CAINIAO_COM',
+    'TEMU',
+    'PDD-YJD'
 }
 
 
@@ -49,7 +51,11 @@ DISPLAY = {
     'PDD': 'PDD',
     'PDD_SPX': 'PDD-SPX',
     'CAINIAO_COM': 'CAINIAO-COM',
-    'CAINIAO_COE': 'CAINIAO-COE'
+    'CAINIAO_COE': 'CAINIAO-COE',
+    'PDD-COE': 'PDD-COE',
+    'PDD-YJD': 'PDD-YJD',
+    'TEMU': 'TEMU',
+    'DDU/AJ': 'DDU/AJ'
 }
 
 
@@ -240,6 +246,7 @@ def project_key(platform, ref):
     # --------------------------------------------------------
 
     mapping = {
+        'DDU/ AJ': 'DDU/AJ',
         'LAZADA': 'LAZADA',
         'TAOBAO': 'TAOBAO',
         'PDD': 'PDD',
@@ -279,6 +286,16 @@ def is_ezbuy(remarks):
 def is_pandan_location(remarks):
     """Explicit warehouse marker: 21 Pandan means our PANDAN warehouse."""
     return bool(re.search(r'21\s*pandan', str(remarks), re.I))
+
+
+def contains_direct(value):
+    """DIRECT is a global handling marker, matched anywhere (DIRECT20/40 included)."""
+    return bool(re.search(r'DIRECT', str(value or ''), re.I))
+
+def is_unstuff_deliver_only(row):
+    """Detect UNSTUFF & DELIVER ONLY in the service/reference field or any row cell."""
+    pattern = re.compile(r'UNSTUFF\s*&\s*DELIVER\s*ONLY', re.I)
+    return any(pattern.search(str(v)) for v in row.values if pd.notna(v))
 
 
 # ============================================================
@@ -380,6 +397,9 @@ def analyze(df):
     # --------------------------------------------------------
 
     pandan_location_week = defaultdict(set)
+
+    # Global DIRECT handling / 月 / 周 / 柜号
+    direct_week = defaultdict(set)
 
 
     # --------------------------------------------------------
@@ -504,6 +524,18 @@ def analyze(df):
                 ''
             )
         )
+        # DIRECT is recorded in the reference/service field (column G in
+        # the current workbook); retain a whole-row fallback for future layouts.
+        direct_marker = contains_direct(row.get('Cainiao B/L Ref/ Other Ref', '')) or any(
+            contains_direct(v) for v in row.values if pd.notna(v)
+        )
+        if direct_marker:
+            direct_week[(mk, wk)].add(container)
+
+        # UNSTUFF & DELIVER ONLY is still a physical unstuffing job. It is
+        # already included in project/container totals; it does not create
+        # any customs-clearance activity in the declarant report.
+        unstuff_deliver_only = is_unstuff_deliver_only(row)
 
         # An explicit 21 Pandan address always confirms unstuffing
         # at our PANDAN warehouse, regardless of Platform / ICA tag.
@@ -651,6 +683,8 @@ def analyze(df):
 
         pandan_location_week,
 
+        direct_week,
+
         third_project_month,
 
         ica_project_month,
@@ -671,7 +705,7 @@ def analyze(df):
 # 月度指标 / 环比
 # ============================================================
 
-def monthly_metrics(mk, pw, tw, project_order=None, pandan_location_week=None):
+def monthly_metrics(mk, pw, tw, project_order=None, pandan_location_week=None, direct_week=None):
     month_pandan = 0
     month_overall = 0
     project_order = project_order or PROJECT_ORDER
@@ -682,6 +716,8 @@ def monthly_metrics(mk, pw, tw, project_order=None, pandan_location_week=None):
         for p in PANDAN_PROJECTS:
             pandan_containers.update(pw.get((mk, w, p), set()))
         pandan_containers -= third_containers
+        if direct_week:
+            pandan_containers -= direct_week.get((mk, w), set())
         # Explicit 21 Pandan address takes precedence over project rules
         # and EZBUY exclusion: it confirms the actual warehouse location.
         if pandan_location_week:
@@ -754,6 +790,8 @@ def build_html(df):
 
         pandan_location_week,
 
+        direct_week,
+
         tpm,
 
         ipm,
@@ -779,7 +817,7 @@ def build_html(df):
     out = []
 
     monthly_summary = {
-        mk: monthly_metrics(mk, pw, tw, project_order, pandan_location_week)
+        mk: monthly_metrics(mk, pw, tw, project_order, pandan_location_week, direct_week)
         for mk in months
     }
 
@@ -879,7 +917,7 @@ body{
     display:grid;
 
     grid-template-columns:
-        repeat(4,minmax(0,1fr));
+        repeat(6,minmax(0,1fr));
 
     gap:10px;
 
@@ -1611,8 +1649,9 @@ the container is automatically classified as an ICA container.
 
             if (
                 project_count
-                or
-                third_count
+                or third_count
+                or direct_week.get((mk, w), set())
+                or pandan_location_week.get((mk, w), set())
             ):
 
                 active.append(w)
@@ -1628,6 +1667,13 @@ the container is automatically classified as an ICA container.
         # ----------------------------------------------------
 
         month_pandan, month_overall = monthly_summary[mk]
+        month_direct = len(set().union(*(direct_week.get((mk, w), set()) for w in range(1, 6))))
+        month_ddu_containers = set()
+        for w in range(1, 6):
+            month_ddu_containers.update(pw.get((mk, w, 'LAZADA'), set()))
+            month_ddu_containers.update(pw.get((mk, w, 'COMONE_DIRECT'), set()))
+            month_ddu_containers.update(pw.get((mk, w, 'COMONE_PANDAN'), set()))
+        month_ddu = len(month_ddu_containers)
 
         current_month = pd.Timestamp(year=y, month=m, day=1)
         previous_month_date = current_month - pd.DateOffset(months=1)
@@ -1690,6 +1736,13 @@ the container is automatically classified as an ICA container.
 
         ts = []
 
+
+        # Only show project columns with at least one container this month.
+        # This is a display-only filter; YTD totals and source project data remain intact.
+        visible_project_order = [
+            p for p in project_order
+            if sum(len(pw.get((mk, w, p), set())) for w in range(1, 6)) > 0
+        ]
 
         # ====================================================
         # 每周统计
@@ -1792,6 +1845,9 @@ the container is automatically classified as an ICA container.
             # 也不是 PANDAN 仓库拆柜，所以排除。
 
             pandan_containers -= third_containers
+            # DIRECT is a global direct-to-other-warehouse marker; it is not
+            # our PANDAN unstuffing unless the explicit 21 Pandan address exists.
+            pandan_containers -= direct_week.get((mk, w), set())
 
             # Explicit 21 Pandan address confirms our warehouse location,
             # regardless of project type or ICA / EZBUY remarks.
@@ -1803,6 +1859,11 @@ the container is automatically classified as an ICA container.
             pandan = len(
                 pandan_containers
             )
+            ddu_week_containers = set(pw.get((mk, w, 'LAZADA'), set()))
+            ddu_week_containers.update(pw.get((mk, w, 'COMONE_DIRECT'), set()))
+            ddu_week_containers.update(pw.get((mk, w, 'COMONE_PANDAN'), set()))
+            ddu_week = len(ddu_week_containers)
+            direct_count = len(direct_week.get((mk, w), set()))
 
 
             # ------------------------------------------------
@@ -1859,7 +1920,7 @@ the container is automatically classified as an ICA container.
                     "</td>"
                 )
 
-                for p in project_order
+                for p in visible_project_order
 
             )
 
@@ -1878,6 +1939,10 @@ Week {w}
 </td>
 
 {cells}
+
+<td>{ddu_week}</td>
+
+<td>{direct_count}</td>
 
 <td class="pandanCell">
 
@@ -1926,7 +1991,7 @@ Week {w}
                 "</td>"
             )
 
-            for p in project_order
+            for p in visible_project_order
 
         )
 
@@ -2333,6 +2398,16 @@ THIRD-PARTY UNSTUFFING TOTAL
 </div>
 
 
+<div class="pill">
+<div class="label">DDU (COMONE + LAZADA)</div>
+<div class="value">{month_ddu}</div>
+</div>
+
+<div class="pill">
+<div class="label">Direct Destuffing</div>
+<div class="value">{month_direct}</div>
+</div>
+
 <div class="pill ica">
 
 <div class="label">
@@ -2404,10 +2479,14 @@ ICA / RED SEAL Total
 
         f"<th>{project_display(p)}</th>"
 
-        for p in project_order
+        for p in visible_project_order
 
     )
 }
+
+<th>DDU</th>
+
+<th>Direct Destuffing</th>
 
 <th class="pandanCell">
 
@@ -2441,6 +2520,10 @@ Total
 
 {total_cells}
 
+
+<td>{month_ddu}</td>
+
+<td>{month_direct}</td>
 
 <td class="pandanCell">
 
@@ -3205,22 +3288,25 @@ def analyze_declarant(df, road_df=None, export_df=None):
 
         project = _overall_project(row) or 'Unknown'
 
-        # NOA and LOA are activity counts. A missing date never removes them.
-        noa_value = row.get('NOA')
-        if is_activity_marker(noa_value):
-            add_metric(bucket, _declarant_name(noa_value), project, 'noa', 1)
+        # UNSTUFF & DELIVER ONLY is a physical unstuffing service, not
+        # customs clearance; exclude it from NOA / LOA / Permit reporting.
+        if not is_unstuff_deliver_only(row):
+            # NOA and LOA are activity counts. A missing date never removes them.
+            noa_value = row.get('NOA')
+            if is_activity_marker(noa_value):
+                add_metric(bucket, _declarant_name(noa_value), project, 'noa', 1)
 
-        loa_value = row.get('LOA ')
-        if is_activity_marker(loa_value):
-            add_metric(bucket, _declarant_name(loa_value), project, 'loa', 1)
+            loa_value = row.get('LOA ')
+            if is_activity_marker(loa_value):
+                add_metric(bucket, _declarant_name(loa_value), project, 'loa', 1)
 
-        # Permit is counted from No. of Permits even if Permit/Done By is blank.
-        permit_count = _numeric(row.get('No. of Permits'))
-        if permit_count > 0:
-            add_metric(
-                bucket, _declarant_name(row.get('Permit')),
-                project, 'permit', permit_count
-            )
+            # Permit is counted from No. of Permits even if Permit/Done By is blank.
+            permit_count = _numeric(row.get('No. of Permits'))
+            if permit_count > 0:
+                add_metric(
+                    bucket, _declarant_name(row.get('Permit')),
+                    project, 'permit', permit_count
+                )
 
     # ---------------- Road sheet ----------------
     if road_df is not None and not road_df.empty:
