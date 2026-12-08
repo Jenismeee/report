@@ -288,14 +288,9 @@ def is_pandan_location(remarks):
     return bool(re.search(r'21\s*pandan', str(remarks), re.I))
 
 
-def contains_direct(value):
-    """DIRECT is a global handling marker, matched anywhere (DIRECT20/40 included)."""
-    return bool(re.search(r'DIRECT', str(value or ''), re.I))
-
-def is_unstuff_deliver_only(row):
-    """Detect UNSTUFF & DELIVER ONLY in the service/reference field or any row cell."""
-    pattern = re.compile(r'UNSTUFF\s*&\s*DELIVER\s*ONLY', re.I)
-    return any(pattern.search(str(v)) for v in row.values if pd.notna(v))
+def is_unstuff_deliver_only(value):
+    """Only the Cainiao B/L Ref / Other Ref field defines Pandan-only unstuffing."""
+    return bool(re.search(r'UNSTUFF\s*&\s*DELIVER\s*ONLY\s*(?:20FT|40FT)', str(value or ''), re.I))
 
 
 # ============================================================
@@ -398,8 +393,11 @@ def analyze(df):
 
     pandan_location_week = defaultdict(set)
 
-    # Global DIRECT handling / 月 / 周 / 柜号
-    direct_week = defaultdict(set)
+    # PDD handled by EZBUY / 月 / 周 / 柜号
+    pdd_ezbuy_week = defaultdict(set)
+
+    # PANDAN ONLY UNSTUFF / 月 / 周 / 柜号
+    pandan_only_week = defaultdict(set)
 
 
     # --------------------------------------------------------
@@ -524,18 +522,10 @@ def analyze(df):
                 ''
             )
         )
-        # DIRECT is recorded in the reference/service field (column G in
-        # the current workbook); retain a whole-row fallback for future layouts.
-        direct_marker = contains_direct(row.get('Cainiao B/L Ref/ Other Ref', '')) or any(
-            contains_direct(v) for v in row.values if pd.notna(v)
-        )
-        if direct_marker:
-            direct_week[(mk, wk)].add(container)
-
-        # UNSTUFF & DELIVER ONLY is still a physical unstuffing job. It is
-        # already included in project/container totals; it does not create
-        # any customs-clearance activity in the declarant report.
-        unstuff_deliver_only = is_unstuff_deliver_only(row)
+        # PANDAN ONLY UNSTUFF is identified ONLY from the service/reference field.
+        # It is a Pandan self-unstuffing job, not DDU UNSTUFF or customs clearance.
+        if is_unstuff_deliver_only(row.get('Cainiao B/L Ref/ Other Ref', '')):
+            pandan_only_week[(mk, wk)].add(container)
 
         # An explicit 21 Pandan address always confirms unstuffing
         # at our PANDAN warehouse, regardless of Platform / ICA tag.
@@ -660,6 +650,8 @@ def analyze(df):
             ].add(
                 container
             )
+            if project == 'PDD':
+                pdd_ezbuy_week[(mk, wk)].add(container)
 
 
             # 保存 EZBUY 柜号 + Project
@@ -683,7 +675,9 @@ def analyze(df):
 
         pandan_location_week,
 
-        direct_week,
+        pdd_ezbuy_week,
+
+        pandan_only_week,
 
         third_project_month,
 
@@ -705,7 +699,7 @@ def analyze(df):
 # 月度指标 / 环比
 # ============================================================
 
-def monthly_metrics(mk, pw, tw, project_order=None, pandan_location_week=None, direct_week=None):
+def monthly_metrics(mk, pw, tw, project_order=None, pandan_location_week=None):
     month_pandan = 0
     month_overall = 0
     project_order = project_order or PROJECT_ORDER
@@ -716,8 +710,6 @@ def monthly_metrics(mk, pw, tw, project_order=None, pandan_location_week=None, d
         for p in PANDAN_PROJECTS:
             pandan_containers.update(pw.get((mk, w, p), set()))
         pandan_containers -= third_containers
-        if direct_week:
-            pandan_containers -= direct_week.get((mk, w), set())
         # Explicit 21 Pandan address takes precedence over project rules
         # and EZBUY exclusion: it confirms the actual warehouse location.
         if pandan_location_week:
@@ -790,7 +782,9 @@ def build_html(df):
 
         pandan_location_week,
 
-        direct_week,
+        pdd_ezbuy_week,
+
+        pandan_only_week,
 
         tpm,
 
@@ -817,7 +811,7 @@ def build_html(df):
     out = []
 
     monthly_summary = {
-        mk: monthly_metrics(mk, pw, tw, project_order, pandan_location_week, direct_week)
+        mk: monthly_metrics(mk, pw, tw, project_order, pandan_location_week)
         for mk in months
     }
 
@@ -1441,6 +1435,9 @@ The existing project-based PANDAN classification is retained.
 In addition, if Remarks For Container contains <strong>21 Pandan</strong>
 (including 21pandan / @21 pandan), the container is counted as unstuffed
 at our PANDAN warehouse regardless of its project or ICA RED SEAL status.
+PANDAN ONLY UNSTUFF is identified only when the reference field contains
+<strong>UNSTUFF &amp; DELIVER ONLY 20FT / 40FT</strong>.
+DDU UNSTUFF includes only COMONE PANDAN and LAZADA.
 
 If the Remarks For Container field contains
 <strong>EZBUY</strong>
@@ -1650,7 +1647,6 @@ the container is automatically classified as an ICA container.
             if (
                 project_count
                 or third_count
-                or direct_week.get((mk, w), set())
                 or pandan_location_week.get((mk, w), set())
             ):
 
@@ -1667,13 +1663,14 @@ the container is automatically classified as an ICA container.
         # ----------------------------------------------------
 
         month_pandan, month_overall = monthly_summary[mk]
-        month_direct = len(set().union(*(direct_week.get((mk, w), set()) for w in range(1, 6))))
         month_ddu_containers = set()
         for w in range(1, 6):
             month_ddu_containers.update(pw.get((mk, w, 'LAZADA'), set()))
-            month_ddu_containers.update(pw.get((mk, w, 'COMONE_DIRECT'), set()))
             month_ddu_containers.update(pw.get((mk, w, 'COMONE_PANDAN'), set()))
         month_ddu = len(month_ddu_containers)
+        month_pandan_only_containers = set().union(*(pandan_only_week.get((mk, w), set()) for w in range(1, 6)))
+        month_pandan_only = len(month_pandan_only_containers)
+        month_pdd_ezbuy = len(set().union(*(pdd_ezbuy_week.get((mk, w), set()) for w in range(1, 6))))
 
         current_month = pd.Timestamp(year=y, month=m, day=1)
         previous_month_date = current_month - pd.DateOffset(months=1)
@@ -1739,10 +1736,24 @@ the container is automatically classified as an ICA container.
 
         # Only show project columns with at least one container this month.
         # This is a display-only filter; YTD totals and source project data remain intact.
-        visible_project_order = [
-            p for p in project_order
-            if sum(len(pw.get((mk, w, p), set())) for w in range(1, 6)) > 0
+        # Keep the requested project order. PDD-EZBUY is displayed as a
+        # separate subset, so its count is removed from the PDD base column.
+        preferred_order = [
+            'COMONE_DIRECT', 'LAZADA', 'COMONE_PANDAN', 'TAOBAO', 'PDD',
+            'PDD_SPX', 'PDD-COE', 'TEMU'
         ]
+        remaining_projects = [p for p in project_order if p not in preferred_order and p != 'PDD']
+        table_project_order = [p for p in preferred_order if p in project_order] + remaining_projects
+        visible_project_order = [
+            p for p in table_project_order
+            if (sum(len(pw.get((mk, w, p), set())) for w in range(1, 6)) - (month_pdd_ezbuy if p == 'PDD' else 0)) > 0
+        ]
+        if month_pdd_ezbuy and 'PDD-EZBUY' not in visible_project_order:
+            insert_at = visible_project_order.index('PDD') + 1 if 'PDD' in visible_project_order else len(visible_project_order)
+            visible_project_order.insert(insert_at, 'PDD-EZBUY')
+        visible_project_order += [x for x in ['DDU UNSTUFF', 'PANDAN ONLY UNSTUFF'] if (
+            (month_ddu if x == 'DDU UNSTUFF' else month_pandan_only) > 0
+        )]
 
         # ====================================================
         # 每周统计
@@ -1768,10 +1779,11 @@ the container is automatically classified as an ICA container.
             }
 
 
+            # PDD-EZBUY is shown as its own column, not double-counted in PDD.
+            counts['PDD'] = max(0, counts.get('PDD', 0) - len(pdd_ezbuy_week.get((mk, w), set())))
+
             # 月度累计
-
             for p in project_order:
-
                 totals[p] += counts[p]
 
 
@@ -1845,10 +1857,6 @@ the container is automatically classified as an ICA container.
             # 也不是 PANDAN 仓库拆柜，所以排除。
 
             pandan_containers -= third_containers
-            # DIRECT is a global direct-to-other-warehouse marker; it is not
-            # our PANDAN unstuffing unless the explicit 21 Pandan address exists.
-            pandan_containers -= direct_week.get((mk, w), set())
-
             # Explicit 21 Pandan address confirms our warehouse location,
             # regardless of project type or ICA / EZBUY remarks.
             pandan_containers.update(
@@ -1860,19 +1868,19 @@ the container is automatically classified as an ICA container.
                 pandan_containers
             )
             ddu_week_containers = set(pw.get((mk, w, 'LAZADA'), set()))
-            ddu_week_containers.update(pw.get((mk, w, 'COMONE_DIRECT'), set()))
             ddu_week_containers.update(pw.get((mk, w, 'COMONE_PANDAN'), set()))
             ddu_week = len(ddu_week_containers)
-            direct_count = len(direct_week.get((mk, w), set()))
+            pandan_only_week_count = len(pandan_only_week.get((mk, w), set()))
+            pdd_ezbuy_week_count = len(pdd_ezbuy_week.get((mk, w), set()))
 
 
             # ------------------------------------------------
             # Overall Total
             # ------------------------------------------------
 
-            overall = sum(
-                counts.values()
-            )
+            # Overall remains the original project total; PDD-EZBUY is a
+            # display-only split of PDD and must not reduce Overall.
+            overall = sum(len(pw.get((mk, w, p), set())) for p in project_order)
 
 
             # 月度指标已预先计算，用于保持环比与月度Total一致。
@@ -1912,17 +1920,18 @@ the container is automatically classified as an ICA container.
             # Project单元格
             # ------------------------------------------------
 
-            cells = ''.join(
-
-                (
-                    "<td>"
-                    f"{counts[p]}"
-                    "</td>"
-                )
-
-                for p in visible_project_order
-
-            )
+            cell_values = []
+            for p in visible_project_order:
+                if p == 'PDD-EZBUY':
+                    value = pdd_ezbuy_week_count
+                elif p == 'DDU UNSTUFF':
+                    value = ddu_week
+                elif p == 'PANDAN ONLY UNSTUFF':
+                    value = pandan_only_week_count
+                else:
+                    value = counts.get(p, 0)
+                cell_values.append(f'<td>{value}</td>')
+            cells = ''.join(cell_values)
 
 
             rows.append(
@@ -1939,10 +1948,6 @@ Week {w}
 </td>
 
 {cells}
-
-<td>{ddu_week}</td>
-
-<td>{direct_count}</td>
 
 <td class="pandanCell">
 
@@ -1983,17 +1988,18 @@ Week {w}
         # Project月度Total
         # ====================================================
 
-        total_cells = ''.join(
-
-            (
-                "<td>"
-                f"{totals[p]}"
-                "</td>"
-            )
-
-            for p in visible_project_order
-
-        )
+        total_cells_parts = []
+        for p in visible_project_order:
+            if p == 'PDD-EZBUY':
+                value = month_pdd_ezbuy
+            elif p == 'DDU UNSTUFF':
+                value = month_ddu
+            elif p == 'PANDAN ONLY UNSTUFF':
+                value = month_pandan_only
+            else:
+                value = totals.get(p, 0)
+            total_cells_parts.append(f'<td>{value}</td>')
+        total_cells = ''.join(total_cells_parts)
 
 
         # ====================================================
@@ -2280,6 +2286,20 @@ No containers were handled by EZBUY this month.
 
 
         # ====================================================
+        # DDU UNSTUFF container list: COMONE PANDAN + LAZADA
+        # Show both project name and container number.
+        # ====================================================
+        ddu_items = []
+        for project_key_name in ('COMONE_PANDAN', 'LAZADA'):
+            for container in sorted(set().union(*(pw.get((mk, w, project_key_name), set()) for w in range(1, 6)))):
+                ddu_items.append(f'<div class="third-item">{html.escape(project_display(project_key_name))}<span class="third-project">Container：{html.escape(container)}</span></div>')
+        ddu_list_html = ''.join(ddu_items) if ddu_items else '<div class="small">No DDU UNSTUFF containers this month.</div>'
+
+        # PANDAN ONLY UNSTUFF container list
+        pandan_only_items = [f'<div class="third-item">{html.escape(c)}</div>' for c in sorted(month_pandan_only_containers)]
+        pandan_only_list_html = ''.join(pandan_only_items) if pandan_only_items else '<div class="small">No PANDAN ONLY UNSTUFF containers this month.</div>'
+
+        # ====================================================
         # 无法归类 ICA
         # ====================================================
 
@@ -2399,13 +2419,8 @@ THIRD-PARTY UNSTUFFING TOTAL
 
 
 <div class="pill">
-<div class="label">DDU (COMONE + LAZADA)</div>
+<div class="label">DDU UNSTUFF (COMONE PANDAN + LAZADA)</div>
 <div class="value">{month_ddu}</div>
-</div>
-
-<div class="pill">
-<div class="label">Direct Destuffing</div>
-<div class="value">{month_direct}</div>
 </div>
 
 <div class="pill ica">
@@ -2484,10 +2499,6 @@ ICA / RED SEAL Total
     )
 }
 
-<th>DDU</th>
-
-<th>Direct Destuffing</th>
-
 <th class="pandanCell">
 
 PANDAN Unstuffing
@@ -2520,10 +2531,6 @@ Total
 
 {total_cells}
 
-
-<td>{month_ddu}</td>
-
-<td>{month_direct}</td>
 
 <td class="pandanCell">
 
@@ -2670,9 +2677,19 @@ but are excluded from PANDAN unstuffing.
 
 </div>
 
-
 </div>
 
+<div class="card">
+<h3 class="h3">DDU UNSTUFF — Project & Container No.</h3>
+<div class="small">COMONE PANDAN + LAZADA · {month_ddu} containers</div>
+<div class="third-list">{ddu_list_html}</div>
+</div>
+
+<div class="card">
+<h3 class="h3">PANDAN ONLY UNSTUFF — Container No.</h3>
+<div class="small">UNSTUFF &amp; DELIVER ONLY 20FT / 40FT · {month_pandan_only} containers</div>
+<div class="third-list">{pandan_only_list_html}</div>
+</div>
 
 </div>
 
