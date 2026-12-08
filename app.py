@@ -290,7 +290,7 @@ def is_pandan_location(remarks):
 
 def is_unstuff_deliver_only(value):
     """Only the Cainiao B/L Ref / Other Ref field defines Pandan-only unstuffing."""
-    return bool(re.search(r'UNSTUFF\s*&\s*DELIVER\s*ONLY\s*(?:20FT|40FT)', str(value or ''), re.I))
+    return bool(re.search(r'UNSTUFF\s*&\s*DELIVER\s*ONLY\s*(?:20FT|40FT)', '' if value is None else str(value), re.I))
 
 
 # ============================================================
@@ -3307,7 +3307,7 @@ def analyze_declarant(df, road_df=None, export_df=None):
 
         # UNSTUFF & DELIVER ONLY is a physical unstuffing service, not
         # customs clearance; exclude it from NOA / LOA / Permit reporting.
-        if not is_unstuff_deliver_only(row):
+        if not is_unstuff_deliver_only(row.get('Cainiao B/L Ref/ Other Ref', '')):
             # NOA and LOA are activity counts. A missing date never removes them.
             noa_value = row.get('NOA')
             if is_activity_marker(noa_value):
