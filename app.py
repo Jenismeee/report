@@ -32,8 +32,7 @@ PANDAN_PROJECTS = {
     'TAOBAO',
     'PDD',
     'CAINIAO_COM',
-    'TEMU',
-    'PDD-YJD'
+    'TEMU'
 }
 
 
@@ -285,7 +284,12 @@ def is_ezbuy(remarks):
 
 def is_pandan_location(remarks):
     """Explicit warehouse marker: 21 Pandan means our PANDAN warehouse."""
-    return bool(re.search(r'21\s*pandan', str(remarks), re.I))
+    return bool(re.search(r'21\s*pandan', '' if remarks is None else str(remarks), re.I))
+
+
+def is_direct_delivery(value):
+    """DIRECT in the reference field means full-container delivery, not Pandan unstuffing."""
+    return bool(re.search(r'\bDIRECT\b', '' if value is None else str(value), re.I))
 
 
 def is_unstuff_deliver_only(value):
@@ -392,6 +396,9 @@ def analyze(df):
     # --------------------------------------------------------
 
     pandan_location_week = defaultdict(set)
+
+    # DIRECT full-container deliveries / 月 / 周 / 柜号
+    direct_delivery_week = defaultdict(set)
 
     # PDD handled by EZBUY / 月 / 周 / 柜号
     pdd_ezbuy_week = defaultdict(set)
@@ -522,9 +529,16 @@ def analyze(df):
                 ''
             )
         )
+        ref_value = row.get('Cainiao B/L Ref/ Other Ref', '')
+
+        # Business type comes from Cainiao B/L Ref / Other Ref (G column).
+        # DIRECT means full-container delivery; do not infer Pandan unstuffing.
+        if is_direct_delivery(ref_value):
+            direct_delivery_week[(mk, wk)].add(container)
+
         # PANDAN ONLY UNSTUFF is identified ONLY from the service/reference field.
         # It is a Pandan self-unstuffing job, not DDU UNSTUFF or customs clearance.
-        if is_unstuff_deliver_only(row.get('Cainiao B/L Ref/ Other Ref', '')):
+        if is_unstuff_deliver_only(ref_value):
             pandan_only_week[(mk, wk)].add(container)
 
         # An explicit 21 Pandan address always confirms unstuffing
@@ -675,6 +689,8 @@ def analyze(df):
 
         pandan_location_week,
 
+        direct_delivery_week,
+
         pdd_ezbuy_week,
 
         pandan_only_week,
@@ -699,7 +715,7 @@ def analyze(df):
 # 月度指标 / 环比
 # ============================================================
 
-def monthly_metrics(mk, pw, tw, project_order=None, pandan_location_week=None):
+def monthly_metrics(mk, pw, tw, project_order=None, pandan_location_week=None, direct_delivery_week=None):
     month_pandan = 0
     month_overall = 0
     project_order = project_order or PROJECT_ORDER
@@ -710,6 +726,9 @@ def monthly_metrics(mk, pw, tw, project_order=None, pandan_location_week=None):
         for p in PANDAN_PROJECTS:
             pandan_containers.update(pw.get((mk, w, p), set()))
         pandan_containers -= third_containers
+        # G-column DIRECT is a full-container delivery, not Pandan unstuffing.
+        if direct_delivery_week:
+            pandan_containers -= direct_delivery_week.get((mk, w), set())
         # Explicit 21 Pandan address takes precedence over project rules
         # and EZBUY exclusion: it confirms the actual warehouse location.
         if pandan_location_week:
@@ -782,6 +801,8 @@ def build_html(df):
 
         pandan_location_week,
 
+        direct_delivery_week,
+
         pdd_ezbuy_week,
 
         pandan_only_week,
@@ -811,7 +832,7 @@ def build_html(df):
     out = []
 
     monthly_summary = {
-        mk: monthly_metrics(mk, pw, tw, project_order, pandan_location_week)
+        mk: monthly_metrics(mk, pw, tw, project_order, pandan_location_week, direct_delivery_week)
         for mk in months
     }
 
@@ -1857,6 +1878,8 @@ the container is automatically classified as an ICA container.
             # 也不是 PANDAN 仓库拆柜，所以排除。
 
             pandan_containers -= third_containers
+            # G-column DIRECT means full-container delivery; exclude it from inferred Pandan.
+            pandan_containers -= direct_delivery_week.get((mk, w), set())
             # Explicit 21 Pandan address confirms our warehouse location,
             # regardless of project type or ICA / EZBUY remarks.
             pandan_containers.update(
